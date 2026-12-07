@@ -1,36 +1,80 @@
 {
-  description = "Emacs package";
+  description = "Emacs package for xattr";
 
   inputs = {
     eldev.flake = false;
-    eldev.url = "github:emacs-eldev/eldev/1.3.1";
+    eldev.url = "github:doublep/eldev/1.3.1";
     emacs-overlay.inputs.nixpkgs.follows = "nixpkgs";
     emacs-overlay.url = "github:nix-community/emacs-overlay";
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    std.inputs.nixpkgs.follows = "nixpkgs";
-    std.url = "github:divnix/std";
     emacsSrc.flake = false;
     emacsSrc.url = "github:emacs-mirror/emacs/emacs-27.1";
   };
 
   outputs = {
-    std,
     self,
+    nixpkgs,
+    emacs-overlay,
     ...
-  } @ inputs:
-    std.growOn {
-      inherit inputs;
-      systems = ["x86_64-linux"];
-      cellsFrom = ./nix;
-      cellBlocks = with std.blockTypes; [
-        (functions "lib")
-        (installables "packages")
-        (installables "devshells")
-      ];
-    }
-    {
-      devShells = std.harvest self ["automation" "devshells"];
-      packages = std.harvest self ["main" "packages"];
-      checks = std.harvest self [["automation" "packages"] ["main" "packages"]];
+  } @ inputs: let
+    inherit (nixpkgs) lib;
+
+    systems = ["x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin"];
+    forAllSystems = f: lib.genAttrs systems (system: f (pkgsFor system));
+
+    pkgsFor = system:
+      import nixpkgs {
+        inherit system;
+        overlays = [emacs-overlay.overlay self.overlays.default];
+      };
+
+    meta = import ./nix/meta.nix {
+      inherit lib;
+      src = self;
+      emacsOverlay = emacs-overlay;
     };
+
+    mkEmacsSrc = callPackage:
+      callPackage ./nix/emacs-src-with-module.nix {src = inputs.emacsSrc;};
+  in {
+    overlays = {
+      default = final: prev: {
+        emacsPackagesFor = emacs:
+          (prev.emacsPackagesFor emacs).overrideScope (efinal: _: {
+            ${meta.name} = efinal.callPackage ./nix/emacs-package.nix {
+              inherit meta;
+              src = self;
+              rev = self.rev or "0000000000000000000000000000000000000000";
+              emacsPkgs = efinal;
+              emacsSrcWithModule = mkEmacsSrc final.callPackage;
+            };
+          });
+      };
+    };
+
+    packages = forAllSystems (pkgs: {
+      default = (pkgs.emacsPackagesFor pkgs.emacs).${meta.name};
+      "emacs-${meta.name}" = (pkgs.emacsPackagesFor pkgs.emacs).${meta.name};
+    });
+
+    devShells = forAllSystems (pkgs: {
+      default = pkgs.mkShell {
+        EMACS_SRC = "${mkEmacsSrc pkgs.callPackage}";
+        packages = [
+          (pkgs.callPackage ./nix/eldev.nix {src = inputs.eldev;})
+          pkgs.alejandra
+          pkgs.statix
+        ];
+        shellHook = ''
+          export ELDEV_DIR=$PWD/.eldev
+        '';
+      };
+    });
+
+    checks = forAllSystems (pkgs: {
+      inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) default;
+    });
+
+    formatter = forAllSystems (pkgs: pkgs.alejandra);
+  };
 }
